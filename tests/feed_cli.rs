@@ -19,6 +19,7 @@ fn main() -> ExitCode {
             env::args_os().collect(),
             &format!("http://127.0.0.1:{port}/feeds/"),
             Duration::from_millis(timeout),
+            Duration::from_millis(40),
         );
     }
     let status = Command::new("python3")

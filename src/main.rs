@@ -6,5 +6,6 @@ fn main() -> ExitCode {
         std::env::args_os().collect(),
         app::PROVIDER,
         Duration::from_secs(10),
+        Duration::from_secs(60),
     )
 }

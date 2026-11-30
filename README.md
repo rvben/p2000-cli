@@ -27,16 +27,29 @@ region = "utrecht"
 
 The PyPI release includes native wheels for macOS on Apple Silicon and Intel, and Linux on ARM64 and x86-64 with glibc 2.35 or newer. Building from the source distribution requires Rust and Cargo.
 
+## Follow new alerts
+
+```sh
+p2000 watch --region utrecht --service brandweer
+p2000 watch --region all --count 5 --json
+```
+
+Watch takes an initial snapshot, then checks the same RSS feed every 60 seconds. It prints newly observed alerts oldest first, preserving feed order for equal timestamps. Use `latest` to read the current snapshot. Press Ctrl+C to stop, or use `--count` to stop after a positive number of new alerts. A quiet feed can take any amount of time to reach that count. The region, service and configuration rules match `latest`.
+
+In a pipe or with `--json`, each line is a complete JSON object with `alert` and `source`. Output is flushed after each alert. Watch remembers the last four distinct nonempty snapshots to suppress repeats, using the GUID, the link, or the publication time, title and description when neither identifier is present. A restarted watch establishes a fresh baseline.
+
+The provider retains a finite window. Alerts that appear and disappear between checks can be missed. When consecutive nonempty snapshots have no entries in common, watch writes a `possible_gap` warning to stderr and continues. A fetch or feed error ends the command with the usual exit code. Records already written remain valid.
+
 ## Output and scripts
 
 Output is text on a terminal and JSON in a pipe. Select either with `-o text`, `-o json`, or `--json`. Run `p2000 schema` for the full command, output, and error contract. Generate shell completions with, for example, `p2000 completions zsh`.
 
-Each JSON report includes the feed URL and license, the number of available items before limiting, and the returned alerts. Items with equal publication times retain their order in the feed. Each alert carries its title, publication time and, when supplied, its description, item link, and GUID. Missing optional values are JSON `null`. The provider controls how far back each snapshot reaches. An empty feed says only that this source currently lists zero items for the selected scope.
+Each `latest` JSON report includes the feed URL and license, the number of available items before limiting, and the returned alerts. Items with equal publication times retain their order in the feed. Each alert carries its title, publication time and, when supplied, its description, item link, and GUID. Missing optional values are JSON `null`. The provider controls how far back each snapshot reaches. An empty feed says only that this source currently lists zero items for the selected scope.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Alerts returned, or offline command completed |
-| 1 | Valid empty feed, with a report on stdout |
+| 0 | Alerts returned, watch count reached or consumer closed the pipe, or offline command completed |
+| 1 | Valid empty feed for `latest`, with a report on stdout |
 | 2 | Config, network, HTTP, feed, or output error |
 | 3 | Invalid invocation or unsupported combination of filters |
 | 5 | Request timed out |

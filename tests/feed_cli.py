@@ -3,6 +3,7 @@ import gzip
 import json
 import os
 import pty
+import select
 import subprocess
 import sys
 import tempfile
@@ -31,13 +32,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         server = self.server
         server.requests.append(self.path)
-        self.send_response(server.status)
-        for key, value in server.headers.items():
+        server.request_headers.append(self.headers)
+        status, headers, body = (server.sequence.pop(0) if server.sequence
+                                 else (server.status, server.headers, server.body))
+        self.send_response(status)
+        for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
         time.sleep(server.delay)
         try:
-            self.wfile.write(server.body)
+            self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -70,6 +74,8 @@ class FeedCLI(unittest.TestCase):
         self.server.body = rss(item("P 1 Oefening"))
         self.server.delay = 0
         self.server.requests = []
+        self.server.request_headers = []
+        self.server.sequence = []
 
     def run_cli(self, *args, code=0, binary=FIXTURE):
         result = subprocess.run([binary, *args], env=self.env, capture_output=True, timeout=8)
@@ -188,6 +194,88 @@ class FeedCLI(unittest.TestCase):
         self.env["P2000_FIXTURE_TIMEOUT_MS"] = "100"
         self.server.delay = 0.4
         self.assertTrue(self.error(kind="timeout",code=5)["retryable"])
+
+    def test_watch_baseline_conditionals_dedup_and_count(self):
+        old = item("Baseline", extra="<guid>one</guid>")
+        changed = item("Edited title", extra="<guid>one</guid>")
+        late = item("Late")
+        early = item("Early", WINTER, "<link>https://example.org/early</link>")
+        other = item("Tie", extra="<guid> </guid>")
+        self.server.sequence = [
+            (200, {"ETag": '"v1"', "Last-Modified": SUMMER}, rss(old)),
+            (304, {"ETag": '"v2"'}, b""),
+            (200, {}, rss(changed, late, late, early)),
+            (200, {}, rss(changed)),
+            (200, {}, rss(changed, late, other, item("Beyond count"))),
+        ]
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text('region = "utrecht"')
+        records = [json.loads(line) for line in self.run_cli(
+            "watch", "--service", "politie", "--count", "3").stdout.splitlines()]
+        self.assertEqual([r["alert"]["title"] for r in records], ["Early", "Late", "Tie"])
+        self.assertTrue(all(r["source"]["provider"] == "Alarmeringen.nl" for r in records))
+        self.assertEqual(self.server.requests, ["/feeds/region/utrecht/politie.rss"] * 5)
+        headers = self.server.request_headers
+        self.assertIsNone(headers[0].get("If-None-Match"))
+        self.assertEqual(headers[1]["If-None-Match"], '"v1"')
+        self.assertEqual(headers[1]["If-Modified-Since"], SUMMER)
+        self.assertEqual(headers[2]["If-None-Match"], '"v2"')
+        self.assertIsNone(headers[3].get("If-Modified-Since"))
+        self.assertIsNone(headers[3].get("If-None-Match"))
+
+    def test_watch_gap_and_failure_after_output(self):
+        self.server.sequence = [(200, {}, rss(item("Baseline"))), (200, {}, rss()),
+                                (200, {}, rss(item("New"))), (503, {}, b"")]
+        result = subprocess.run([FIXTURE, "watch", "--json"], env=self.env,
+                                capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["alert"]["title"], "New")
+        warning, error = map(json.loads, result.stderr.splitlines())
+        self.assertEqual(warning["warning"]["kind"], "possible_gap")
+        self.assertTrue(error["error"]["retryable"])
+        self.assertEqual(error["error"]["kind"], "upstream_unavailable")
+
+    def test_watch_real_terminal_and_empty_baseline(self):
+        self.server.sequence = [(200, {}, rss()), (200, {}, rss(item("First")))]
+        master, slave = pty.openpty()
+        try:
+            result = subprocess.run([FIXTURE, "watch", "--count", "1"], stdout=slave,
+                                    stderr=subprocess.PIPE, env=self.env, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"Watching https://alarmeringen.nl/feeds/all.rss", result.stderr)
+            self.assertIn(b"CC BY-NC-ND", result.stderr)
+            self.assertIn(b"First", os.read(master, 8192))
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_watch_flushes_while_running_and_accepts_closed_pipe(self):
+        self.server.sequence = [(200, {}, rss()), (200, {}, rss(item("First")))]
+        self.server.body = rss(item("First"))
+        child = subprocess.Popen([FIXTURE, "watch"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=self.env)
+        try:
+            self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+            self.assertEqual(json.loads(child.stdout.readline())["alert"]["title"], "First")
+            self.assertIsNone(child.poll())
+            child.stdout.close()
+            self.server.body = rss(item("First"), item("Second"))
+            self.assertEqual(child.wait(timeout=4), 0)
+            self.assertEqual(child.stderr.read(), b"")
+        finally:
+            child.kill()
+            child.wait()
+            child.stdout.close()
+            child.stderr.close()
+
+    def test_watch_rejects_unsolicited_304_and_invalid_args(self):
+        self.server.status = 304
+        self.error("watch", kind="http")
+        self.server.requests.clear()
+        for args in [("watch","--count","0"), ("watch","--limit","1"),
+                     ("watch","--region","utrecht","--service","trauma")]:
+            self.error(*args, kind="usage", code=3)
+        self.assertEqual(self.server.requests, [])
 
     def test_usage_errors(self):
         for args in [("--region","absent"),("--limit","0"),("regions","--limit","2"),

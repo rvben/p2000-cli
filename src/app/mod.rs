@@ -2,6 +2,7 @@ mod error;
 mod feed;
 mod schema;
 mod scope;
+mod watch;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use error::{Error, Kind};
@@ -32,13 +33,19 @@ impl Format {
 }
 
 #[derive(Args, Default)]
-struct Lookup {
+struct Filters {
     /// Region slug (see 'regions'), or 'all' for nationwide. Overrides saved region.
     #[arg(long)]
     region: Option<String>,
     /// Select a provider feed by service. Trauma is nationwide only.
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(scope::SERVICES.iter().copied()))]
     service: Option<String>,
+}
+
+#[derive(Args, Default)]
+struct Lookup {
+    #[command(flatten)]
+    filters: Filters,
     /// Maximum number of alerts, newest first [default: 10].
     #[arg(long)]
     limit: Option<NonZeroUsize>,
@@ -66,10 +73,23 @@ struct Cli {
     command: Option<Command>,
 }
 
+enum Mode {
+    Latest(Option<NonZeroUsize>),
+    Watch(Option<NonZeroUsize>),
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Read the latest alerts (the default command).
     Latest(Lookup),
+    /// Follow new alerts after the first snapshot. Checks RSS every 60 seconds.
+    Watch {
+        #[command(flatten)]
+        filters: Filters,
+        /// Stop after emitting this many new alerts (default: until interrupted).
+        #[arg(long)]
+        count: Option<NonZeroUsize>,
+    },
     /// List supported region slugs and names offline.
     Regions,
     /// Print the machine-readable clispec contract.
@@ -144,17 +164,20 @@ fn execute(
     cli: Cli,
     base: &str,
     timeout: Duration,
+    poll_interval: Duration,
     json: bool,
     out: &mut impl Write,
 ) -> Result<u8, Error> {
     if cli.command.is_some()
-        && (cli.lookup.region.is_some()
-            || cli.lookup.service.is_some()
+        && (cli.lookup.filters.region.is_some()
+            || cli.lookup.filters.service.is_some()
             || cli.lookup.limit.is_some())
     {
-        return Err(Kind::Usage.error("Place lookup flags after latest, or omit the command."));
+        return Err(
+            Kind::Usage.error("Place feed options after latest or watch, or omit the command.")
+        );
     }
-    let lookup = match cli.command {
+    let (filters, mode) = match cli.command {
         Some(Command::Regions) => {
             if json {
                 let regions: Vec<_> = scope::REGIONS
@@ -187,24 +210,43 @@ fn execute(
             out.write_all(&bytes).map_err(|e| Kind::Io.error(e))?;
             return Ok(0);
         }
-        Some(Command::Latest(lookup)) => lookup,
-        None => cli.lookup,
+        Some(Command::Watch { filters, count }) => (filters, Mode::Watch(count)),
+        Some(Command::Latest(lookup)) => (lookup.filters, Mode::Latest(lookup.limit)),
+        None => (cli.lookup.filters, Mode::Latest(cli.lookup.limit)),
     };
-    let region = scope::region(lookup.region)?;
-    let path = scope::feed_path(&region, lookup.service.as_deref())?;
-    let mut alerts = feed::fetch(&format!("{base}{path}"), timeout)?;
+    let region = scope::region(filters.region)?;
+    let path = scope::feed_path(&region, filters.service.as_deref())?;
+    let source = Source {
+        provider: "Alarmeringen.nl",
+        feed_url: format!("{PROVIDER}{path}"),
+        license_url: feed::LICENSE,
+    };
+    let mut reader = feed::Reader::new(format!("{base}{path}"), timeout);
+    let mut alerts = reader
+        .read()?
+        .ok_or_else(|| Kind::Http.error("Missing initial feed snapshot."))?;
+    let limit = match mode {
+        Mode::Watch(count) => {
+            return watch::follow(
+                &mut reader,
+                alerts,
+                &source,
+                count,
+                poll_interval,
+                json,
+                out,
+            );
+        }
+        Mode::Latest(limit) => limit,
+    };
     let available = alerts.len();
-    alerts.truncate(lookup.limit.map_or(10, NonZeroUsize::get));
+    alerts.truncate(limit.map_or(10, NonZeroUsize::get));
     let report = Report {
         region,
-        service: lookup.service,
+        service: filters.service,
         available,
         alerts,
-        source: Source {
-            provider: "Alarmeringen.nl",
-            feed_url: format!("{PROVIDER}{path}"),
-            license_url: feed::LICENSE,
-        },
+        source,
     };
     if json {
         json_line(out, &report)?;
@@ -236,7 +278,12 @@ fn error_format(args: &[OsString]) -> Format {
     format
 }
 
-pub(crate) fn entry(args: Vec<OsString>, base: &str, timeout: Duration) -> ExitCode {
+pub(crate) fn entry(
+    args: Vec<OsString>,
+    base: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> ExitCode {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let (result, format) = match Cli::try_parse_from(&args) {
@@ -247,7 +294,14 @@ pub(crate) fn entry(args: Vec<OsString>, base: &str, timeout: Duration) -> ExitC
                 cli.output.unwrap_or_default()
             };
             (
-                execute(cli, base, timeout, format.is_json(), &mut out),
+                execute(
+                    cli,
+                    base,
+                    timeout,
+                    poll_interval,
+                    format.is_json(),
+                    &mut out,
+                ),
                 format,
             )
         }

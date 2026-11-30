@@ -4,6 +4,7 @@ use chrono_tz::Europe::Amsterdam;
 use roxmltree::{Document, Node, ParsingOptions};
 use serde::Serialize;
 use std::time::Duration;
+use ureq::http::header::{ETAG, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 
 pub const BASE: &str = "https://alarmeringen.nl/feeds/";
 pub const LICENSE: &str = "https://creativecommons.org/licenses/by-nc-nd/3.0/";
@@ -28,37 +29,76 @@ fn transport_error(error: ureq::Error) -> Error {
     kind.error(error)
 }
 
-pub fn fetch(url: &str, timeout: Duration) -> Result<Vec<Alert>, Error> {
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .user_agent(concat!("p2000/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
-    let mut response = client
-        .get(url)
-        .header("Accept", "application/rss+xml, application/xml, text/xml")
-        .call()
-        .map_err(transport_error)?;
-    let status = response.status().as_u16();
-    if status != 200 {
-        let kind = if matches!(status, 408 | 429 | 500..=599) {
-            Kind::UpstreamUnavailable
-        } else {
-            Kind::Http
-        };
-        return Err(kind.error(format!("The feed returned HTTP {status}.")));
+pub struct Reader {
+    url: String,
+    client: ureq::Agent,
+    etag: Option<HeaderValue>,
+    modified: Option<HeaderValue>,
+}
+
+impl Reader {
+    pub fn new(url: String, timeout: Duration) -> Self {
+        let client = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .user_agent(concat!("p2000/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Self {
+            url,
+            client,
+            etag: None,
+            modified: None,
+        }
     }
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BYTES)
-        .read_to_vec()
-        .map_err(transport_error)?;
-    let xml =
-        std::str::from_utf8(&bytes).map_err(|_| Kind::Feed.error("The RSS feed is not UTF-8."))?;
-    parse(xml)
+
+    /// None means the server validated a previously read snapshot.
+    pub fn read(&mut self) -> Result<Option<Vec<Alert>>, Error> {
+        let mut request = self
+            .client
+            .get(&self.url)
+            .header("Accept", "application/rss+xml, application/xml, text/xml");
+        if let Some(value) = &self.etag {
+            request = request.header(IF_NONE_MATCH, value);
+        }
+        if let Some(value) = &self.modified {
+            request = request.header(IF_MODIFIED_SINCE, value);
+        }
+        let mut response = request.call().map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let etag = response.headers().get(ETAG).cloned();
+        let modified = response.headers().get(LAST_MODIFIED).cloned();
+        if status == 304 && (self.etag.is_some() || self.modified.is_some()) {
+            if etag.is_some() {
+                self.etag = etag;
+            }
+            if modified.is_some() {
+                self.modified = modified;
+            }
+            return Ok(None);
+        }
+        if status != 200 {
+            let kind = if matches!(status, 408 | 429 | 500..=599) {
+                Kind::UpstreamUnavailable
+            } else {
+                Kind::Http
+            };
+            return Err(kind.error(format!("The feed returned HTTP {status}.")));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BYTES)
+            .read_to_vec()
+            .map_err(transport_error)?;
+        let xml = std::str::from_utf8(&bytes)
+            .map_err(|_| Kind::Feed.error("The RSS feed is not UTF-8."))?;
+        let alerts = parse(xml)?;
+        self.etag = etag;
+        self.modified = modified;
+        Ok(Some(alerts))
+    }
 }
 
 fn children<'a, 'input>(
