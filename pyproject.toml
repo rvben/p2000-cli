@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[project]
+name = "p2000"
+dynamic = ["version"]
+description = "Read recent Dutch P2000 pager alerts in the terminal or as JSON"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "MIT"
+dependencies = []
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Source = "https://github.com/rvben/p2000-cli"
+
+[tool.maturin]
+bindings = "bin"
+locked = true
