@@ -4,3 +4,9 @@ strict = true
 
 [automation]
 security_remediation = true
+
+[audit]
+ignore-advisories = [
+  { id = "RUSTSEC-2026-0543", reason = "RustSec classifies chrono as unmaintained, without a security category or fixed release. Retain the current dependency pending a migration review.", expires = "2027-01-05" },
+  { id = "RUSTSEC-2026-0555", reason = "RustSec classifies chrono-tz as unmaintained, without a security category or fixed release. Retain the current dependency pending a migration review.", expires = "2027-01-05" },
+]
