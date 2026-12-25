@@ -1,4 +1,7 @@
-.PHONY: build test lint check conformance install
+.PHONY: build test lint check conformance install msrv
+
+# Minimum supported Rust version, read from Cargo.toml.
+MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
 
 build:
 	cargo build --locked
@@ -11,6 +14,10 @@ lint:
 	cargo clippy --locked --all-targets -- -D warnings
 
 check: lint test
+
+msrv:
+	rustup toolchain install $(MSRV) --profile minimal
+	cargo +$(MSRV) check --locked --all-targets
 
 conformance: build
 	clispec score ./target/debug/p2000 regions

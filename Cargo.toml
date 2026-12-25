@@ -2,6 +2,7 @@
 name = "p2000"
 version = "0.1.1"
 edition = "2024"
+rust-version = "1.90"
 description = "Read recent Dutch P2000 pager alerts from Alarmeringen.nl"
 license = "MIT"
 repository = "https://github.com/rvben/p2000-cli"
